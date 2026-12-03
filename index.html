@@ -285,6 +285,9 @@
   .section-divider::after{
     content:""; flex:1; height:1px; background:var(--rule);
   }
+  .attendance-compact .card-header h3{ font-size:14px; }
+  .attendance-compact input[type=number]{ padding:7px 8px; text-align:center; }
+  .attendance-compact .field-label{ font-size:10px; margin-bottom:4px; }
   .stat-card{
     background:var(--card); border:1px solid var(--rule-soft); border-radius:var(--radius);
     padding:18px 20px; box-shadow:var(--shadow); position:relative; overflow:hidden;
@@ -968,6 +971,7 @@ let STATE = {
   agentReviews: [],
   viewerSupportId: null,
   personalTargets: {},
+  attendance: {},
   agentReviewDeletionCounts: {},
   agentReviewAugust2026Seeded: false,
   historicalDuplicatesCleaned: false,
@@ -1096,6 +1100,7 @@ function mergeStates(local, remote){
     deletedAgentReviewIds,
     viewerSupportId: local.viewerSupportId,
     personalTargets: { ...(remote.personalTargets||{}), ...(local.personalTargets||{}) },
+    attendance: { ...(remote.attendance||{}), ...(local.attendance||{}) },
     agentReviewDeletionCounts: mergeMaxCounts(remote.agentReviewDeletionCounts, local.agentReviewDeletionCounts),
     agentReviewAugust2026Seeded: !!(local.agentReviewAugust2026Seeded || remote.agentReviewAugust2026Seeded),
     historicalDuplicatesCleaned: !!(local.historicalDuplicatesCleaned || remote.historicalDuplicatesCleaned),
@@ -1140,7 +1145,7 @@ function dedupeSupports(state){
   (state.records||[]).forEach(r=>{ r.supportId = remapId(r.supportId); });
   (state.agentReviews||[]).forEach(a=>{ a.supportId = remapId(a.supportId); });
   (state.surveyScores||[]).forEach(s=>{ s.supportId = remapId(s.supportId); });
-  ['personalTargets'].forEach(field=>{
+  ['personalTargets','attendance'].forEach(field=>{
     const out = {};
     Object.entries(state[field]||{}).forEach(([key,val])=>{
       const idx = key.indexOf(':');
@@ -1237,6 +1242,7 @@ async function loadState(){
       STATE.agentReviews = parsed.agentReviews || [];
       STATE.viewerSupportId = parsed.viewerSupportId || null;
       STATE.personalTargets = parsed.personalTargets || {};
+      STATE.attendance = parsed.attendance || {};
       STATE.agentReviewDeletionCounts = parsed.agentReviewDeletionCounts || {};
       STATE.agentReviewAugust2026Seeded = !!parsed.agentReviewAugust2026Seeded;
       STATE.historicalDuplicatesCleaned = !!parsed.historicalDuplicatesCleaned;
@@ -1282,6 +1288,7 @@ async function loadState(){
           agentReviews: remote.agentReviews || [],
           viewerSupportId: null,
           personalTargets: remote.personalTargets || {},
+          attendance: remote.attendance || {},
           agentReviewDeletionCounts: remote.agentReviewDeletionCounts || {},
           agentReviewAugust2026Seeded: !!remote.agentReviewAugust2026Seeded,
           historicalDuplicatesCleaned: !!remote.historicalDuplicatesCleaned,
@@ -1364,6 +1371,7 @@ function seedState(){
     agentReviews: [],
     viewerSupportId: null,
     personalTargets: {},
+    attendance: {},
     agentReviewDeletionCounts: {},
     agentReviewAugust2026Seeded: false,
     historicalDuplicatesCleaned: false,
@@ -1391,6 +1399,18 @@ function findOrCreateSupport(canonicalName, aliases){
   }
   if(!sup){ sup = { id: uid('sup'), name: canonicalName }; STATE.supports.push(sup); }
   return sup;
+}
+// Matches a name against the Active Roster (STATE.supports) only \u2014 never
+// creates a new entry. Used for uploads like Call Stats that cover a much
+// wider set of agents than just this team's SEQAS supports, so a name that
+// isn't already on the Active Roster is simply skipped rather than silently
+// added as a new "support" (which would otherwise pollute the Viewing As
+// picker and the Active Roster chip list with people who aren't actually
+// being evaluated here).
+function findExistingSupport(name){
+  const lower = (name||'').trim().toLowerCase();
+  if(!lower) return null;
+  return STATE.supports.find(s=>s.name.toLowerCase()===lower) || null;
 }
 async function ensureAugustSeed(){
   if(STATE.seededAugust2026) return;
@@ -1630,8 +1650,29 @@ function getPersonalTarget(supportId, month){
   if(STATE.personalTargets[key] !== undefined && STATE.personalTargets[key] !== null && STATE.personalTargets[key] !== '') return Number(STATE.personalTargets[key]);
   return null;
 }
+function getAttendance(supportId, month){
+  const key = personalTargetKey(supportId, month);
+  return STATE.attendance[key] || { absent:0, vl:0, ml:0, el:0 };
+}
+function getWorkingDaysInMonth(month){
+  const [y,m] = month.split('-').map(Number);
+  const daysInMonth = new Date(y, m, 0).getDate();
+  let count = 0;
+  for(let d=1; d<=daysInMonth; d++){
+    const day = new Date(y, m-1, d).getDay();
+    if(day !== 0 && day !== 6) count++;
+  }
+  return count;
+}
 function getAdjustedTarget(supportId, month){
-  return getPersonalTarget(supportId, month);
+  const base = getPersonalTarget(supportId, month);
+  if(base===null) return null;
+  const att = getAttendance(supportId, month);
+  const leaveDays = (Number(att.absent)||0) + (Number(att.vl)||0) + (Number(att.ml)||0) + (Number(att.el)||0);
+  const workingDays = getWorkingDaysInMonth(month);
+  if(leaveDays<=0 || workingDays<=0) return base;
+  const factor = Math.max(0, (workingDays - leaveDays) / workingDays);
+  return Math.max(0, Math.round(base * factor));
 }
 function scoreBadgeClass(pct){
   if(pct===null || pct===undefined) return 'neutral';
@@ -1973,8 +2014,12 @@ async function applyCallStatsUpload(rows, fileName){
   STATE.deletedCallStatsUploadIds = STATE.deletedCallStatsUploadIds || [];
   oldUploadIds.forEach(id=>{ if(!STATE.deletedCallStatsUploadIds.includes(id)) STATE.deletedCallStatsUploadIds.push(id); });
   STATE.callStats = (STATE.callStats||[]).filter(c=>!monthsInFile.includes(c.month));
+  let matchedCount = 0;
+  const skippedNames = new Set();
   rows.forEach(r=>{
-    const sup = findOrCreateSupport(r.name, []);
+    const sup = findExistingSupport(r.name);
+    if(!sup){ skippedNames.add(r.name); return; }
+    matchedCount++;
     STATE.callStats.push({
       id: uid('cstrow'),
       uploadId,
@@ -1988,9 +2033,9 @@ async function applyCallStatsUpload(rows, fileName){
       uploadedAt: now
     });
   });
-  STATE.callStatsUploadMeta = { uploadId, fileName: fileName||'', uploadedAt: now, rowCount: rows.length, months: monthsInFile };
+  STATE.callStatsUploadMeta = { uploadId, fileName: fileName||'', uploadedAt: now, rowCount: matchedCount, months: monthsInFile };
   await saveState();
-  return { count: rows.length, months: monthsInFile };
+  return { count: matchedCount, skippedCount: skippedNames.size, months: monthsInFile };
 }
 async function clearCallStats(){
   const allUploadIds = Array.from(new Set((STATE.callStats||[]).map(c=>c.uploadId).filter(Boolean)));
@@ -2118,6 +2163,7 @@ const AGENT_REVIEW_TYPES = ['Procedural','Knowledge Gap','Behaviour','Troublesho
 const AGENT_COMMENDATION_CATEGORIES = ['Exceptional Customer Service','Technical Excellence','Process & Policy Adherence','Efficiency & Productivity','Team Collaboration','Going Above & Beyond'];
 const SEVERITY_LEVELS = ['Low','Medium','High','Critical'];
 const IMPACT_LEVELS = ['Low','Medium','High','Significant'];
+let myAgentEntriesExpanded = false;
 let agentReviewKind = 'review';
 let editingAgentReviewId = null;
 
@@ -2422,19 +2468,43 @@ function renderDashboard(){
     </tr>`;
   }).join('');
 
-  const callStatsMonthsOnFile = callStatsMonthsAvailable();
-  const callStatsRows = sortedSupports().map(s=>{
-    const agg = aggregateCallStats(callStatsEntriesFor(dashMonths, s.id));
-    if(!agg){
-      return `<tr><td style="font-weight:600;">${esc(s.name)}</td><td class="num" style="color:var(--slate-soft);">—</td><td class="num" style="color:var(--slate-soft);">—</td><td class="num" style="color:var(--slate-soft);">—</td><td class="num" style="color:var(--slate-soft);">—</td></tr>`;
-    }
+  const attendanceDashRows = sortedSupports().map(s=>{
+    let absent=0, vl=0, ml=0, el=0;
+    dashMonths.forEach(m=>{
+      const att = getAttendance(s.id, m);
+      absent += Number(att.absent)||0;
+      vl += Number(att.vl)||0;
+      ml += Number(att.ml)||0;
+      el += Number(att.el)||0;
+    });
+    const total = absent+vl+ml+el;
     return `<tr>
       <td style="font-weight:600;">${esc(s.name)}</td>
-      <td class="num">${fmtMinutes(agg.handleTimeMin)}</td>
-      <td class="num">${fmtMinutes(agg.activeTimeMin)}</td>
-      <td class="num">${fmtSeconds(agg.asaSec)}</td>
-      <td class="num">${agg.chatCount}</td>
+      <td class="num">${total ? `A:${absent} VL:${vl} ML:${ml} EL:${el}` : '<span style="color:var(--slate-soft);">\u2014</span>'}</td>
+      <td class="num" style="font-weight:600;">${total || '<span style="color:var(--slate-soft);">0</span>'}</td>
     </tr>`;
+  }).join('');
+
+  const callStatsMonthsOnFile = callStatsMonthsAvailable();
+  // In "All Years" mode, only show columns for months that actually have call
+  // stats data (avoids a wide table full of empty dashes); in "Select Months"
+  // mode, show exactly the months the supervisor picked, blank cells and all,
+  // so a month with no data is clearly visible rather than just omitted.
+  const callStatsDisplayMonths = dashboardMonthMode==='all'
+    ? callStatsMonthsOnFile.filter(m=>dashMonths.includes(m))
+    : dashMonths;
+  const callStatsRows = sortedSupports().map(s=>{
+    const monthCells = callStatsDisplayMonths.map(m=>{
+      const agg = aggregateCallStats(callStatsEntriesFor([m], s.id));
+      if(!agg) return `<td class="num" style="color:var(--slate-soft); font-size:11.5px;">\u2014</td>`;
+      const tooltip = `AHT ${fmtMinutes(agg.handleTimeMin)} \u00b7 Active ${fmtMinutes(agg.activeTimeMin)} \u00b7 ASA ${fmtSeconds(agg.asaSec)} \u00b7 ${agg.chatCount} chats`;
+      return `<td class="num" style="font-size:11.5px; white-space:nowrap;" title="${esc(tooltip)}">${fmtMinutes(agg.handleTimeMin)} / ${fmtMinutes(agg.activeTimeMin)} / ${fmtSeconds(agg.asaSec)} <span style="color:var(--slate-soft);">(${agg.chatCount})</span></td>`;
+    }).join('');
+    const overallAgg = aggregateCallStats(callStatsEntriesFor(dashMonths, s.id));
+    const overallCell = overallAgg
+      ? `<td class="num" style="white-space:nowrap;"><strong>${fmtMinutes(overallAgg.handleTimeMin)}</strong> / <strong>${fmtMinutes(overallAgg.activeTimeMin)}</strong> / <strong>${fmtSeconds(overallAgg.asaSec)}</strong> <span style="color:var(--slate-soft);">(${overallAgg.chatCount})</span></td>`
+      : `<td class="num" style="color:var(--slate-soft);">\u2014</td>`;
+    return `<tr><td style="font-weight:600;">${esc(s.name)}</td>${monthCells}${overallCell}</tr>`;
   }).join('');
 
   return `
@@ -2530,10 +2600,28 @@ function renderDashboard(){
     <div class="card-body" style="overflow-x:auto;">
       ${STATE.supports.length ? `
       <table>
-        <thead><tr><th>Support</th><th>Handle Time</th><th>Active Time</th><th>ASA</th><th>Chats</th></tr></thead>
+        <thead><tr><th>Support</th>${callStatsDisplayMonths.map(m=>`<th>${monthLabel(m).slice(0,3).toUpperCase()} '${m.slice(2,4)}</th>`).join('')}<th>Combined</th></tr></thead>
         <tbody>${callStatsRows}</tbody>
-      </table>` : emptyState('No supports yet', 'Add your team on the Manage Supports tab.', 'supports','Add supports')}
+      </table>
+      <p class="field-hint" style="margin-top:14px;">Each cell reads Handle Time / Active Time / ASA, with chat count in parentheses \u2014 hover a cell for the full breakdown. <strong>Combined</strong> blends every month in ${esc(periodLabel)} into one figure, weighted by chat volume.</p>
+      ` : emptyState('No supports yet', 'Add your team on the Manage Supports tab.', 'supports','Add supports')}
       ${!callStatsMonthsOnFile.length ? `<p class="field-hint" style="margin-top:14px;">No call stats file has been uploaded yet. Upload the T3/SUPPORT Chat Internal export from the Manage Supports tab.</p>` : ''}
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:20px;">
+    <div class="card-header">
+      <h3>Attendance</h3>
+      <span style="font-size:11.5px; color:var(--slate-soft);">Logged by each support from their own dashboard &middot; ${esc(periodLabel)}</span>
+    </div>
+    <div class="card-body" style="overflow-x:auto;">
+      ${STATE.supports.length ? `
+      <table>
+        <thead><tr><th>Support</th><th>Breakdown</th><th>Total Days</th></tr></thead>
+        <tbody>${attendanceDashRows}</tbody>
+      </table>
+      <p class="field-hint" style="margin-top:14px;">Totals across ${esc(periodLabel)}. This also drives each support's Agent Review target reduction \u2014 see Review Count &amp; Target for the month-by-month breakdown.</p>
+      ` : emptyState('No supports yet', 'Add your team on the Manage Supports tab.', 'supports','Add supports')}
     </div>
   </div>
   `;
@@ -2568,6 +2656,15 @@ function renderCounts(){
     return `<tr><td style="font-weight:600;">${esc(sup.name)}</td>${cells}</tr>`;
   }).join('');
 
+  const attendanceRows = sortedSupports().map(sup=>{
+    const cells = months.map(m=>{
+      const att = getAttendance(sup.id, m);
+      const total = (Number(att.absent)||0)+(Number(att.vl)||0)+(Number(att.ml)||0)+(Number(att.el)||0);
+      return `<td class="num">${total ? `A:${att.absent||0} VL:${att.vl||0} ML:${att.ml||0} EL:${att.el||0}` : '<span style="color:var(--slate-soft);">\u2014</span>'}</td>`;
+    }).join('');
+    return `<tr><td style="font-weight:600;">${esc(sup.name)}</td>${cells}</tr>`;
+  }).join('');
+
   return `
   <div class="card">
     <div class="card-header">
@@ -2592,13 +2689,27 @@ function renderCounts(){
   <div class="card" style="margin-top:20px;">
     <div class="card-header">
       <h3>Personal Targets</h3>
-      <span style="font-size:11.5px; color:var(--slate-soft);">Each support's monthly Agent Review goal \u2014 shown on their own dashboard</span>
+      <span style="font-size:11.5px; color:var(--slate-soft);">Each support's monthly Agent Review goal \u2014 shown on their own dashboard, adjusted for attendance</span>
     </div>
     <div class="card-body" style="overflow-x:auto;">
       ${STATE.supports.length ? `
       <table class="count-table">
         <thead><tr><th>Support</th>${months.map(m=>`<th>${monthLabel(m).slice(0,3).toUpperCase()} '${m.slice(2,4)}</th>`).join('')}</tr></thead>
         <tbody>${personalTargetRows}</tbody>
+      </table>` : emptyState('No supports yet', 'Add your team on the Manage Supports tab to begin tracking.', 'supports','Add supports')}
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:20px;">
+    <div class="card-header">
+      <h3>Attendance on File</h3>
+      <span style="font-size:11.5px; color:var(--slate-soft);">Read-only \u2014 supports log this from their own dashboard</span>
+    </div>
+    <div class="card-body" style="overflow-x:auto;">
+      ${STATE.supports.length ? `
+      <table class="count-table">
+        <thead><tr><th>Support</th>${months.map(m=>`<th>${monthLabel(m).slice(0,3).toUpperCase()} '${m.slice(2,4)}</th>`).join('')}</tr></thead>
+        <tbody>${attendanceRows}</tbody>
       </table>` : emptyState('No supports yet', 'Add your team on the Manage Supports tab to begin tracking.', 'supports','Add supports')}
     </div>
   </div>
@@ -2873,7 +2984,7 @@ function renderSupports(){
   <div class="card" style="margin-top:20px;">
     <div class="card-header"><h3>Upload Call Stats</h3><span style="font-size:11.5px; color:var(--slate-soft);">T3/SUPPORT Chat Internal export (Handle Time, Active Time, ASA)</span></div>
     <div class="card-body">
-      <p style="margin:0 0 14px 0; font-size:13px; color:var(--slate);">Upload the T3/SUPPORT Chat Internal export to see each support's Handle Time, Active Time, and Average Speed of Answer (ASA). The file is read per chat and re-grouped by month automatically \u2014 it does not need to cover just one month, and uploading a new file replaces any existing data for whichever months it contains.</p>
+      <p style="margin:0 0 14px 0; font-size:13px; color:var(--slate);">Upload the T3/SUPPORT Chat Internal export to see each support's Handle Time, Active Time, and Average Speed of Answer (ASA). The file is read per chat and re-grouped by month automatically \u2014 it does not need to cover just one month, and uploading a new file replaces any existing data for whichever months it contains. Only names already on the <strong>Active Roster</strong> (Manage Supports) are matched \u2014 anyone else in the file is skipped rather than being added as a new support. To include someone new, add them to the Active Roster first, then re-upload this file.</p>
       <div class="field">
         <label class="field-label">Call Stats File (.xlsx)</label>
         <input type="file" id="callStatsFile" accept=".xlsx,.xls">
@@ -2965,6 +3076,9 @@ function renderMyDashboard(){
       <td><span class="badge ${scoreBadgeClass(r.percent)}">${r.total}/${MAX_SCORE} &middot; ${pctStr(r.percent)}</span></td>
     </tr>`).join('');
 
+  const thisMonthTarget = getPersonalTarget(viewerId, currentMonth);
+  const att = getAttendance(viewerId, currentMonth);
+  const leaveDays = (Number(att.absent)||0)+(Number(att.vl)||0)+(Number(att.ml)||0)+(Number(att.el)||0);
   const adjustedTarget = getAdjustedTarget(viewerId, currentMonth);
 
   const myAgentAll = STATE.agentReviews.filter(a=>a.supportId===viewerId);
@@ -3071,7 +3185,7 @@ function renderMyDashboard(){
       <div class="delta">
         ${adjustedTarget===null
           ? 'Ask your supervisor to set your monthly target'
-          : `${myAgentThisMonth.length} of ${adjustedTarget}`}
+          : `${myAgentThisMonth.length} of ${adjustedTarget}${leaveDays>0?` (adjusted for ${leaveDays} leave day${leaveDays===1?'':'s'})`:''}`}
         ${completionRate!==null && completionRate>=1 ? '<span class="badge green" style="margin-left:6px;">Target reached</span>' : ''}
       </div>
     </div>
@@ -3085,17 +3199,6 @@ function renderMyDashboard(){
       <div class="value">${commendationCount}</div>
       <div class="delta">${commendationCountMonth} this month</div>
     </div>
-  </div>
-
-  <div class="card" style="margin-bottom:20px;">
-    <div class="card-header">
-      <h3>Agent Entries</h3>
-      <div style="display:flex; align-items:center; gap:12px;">
-        <select id="dashAgentReviewMonthFilter" style="width:auto; font-size:12.5px; padding:6px 8px;"></select>
-        <button class="btn ghost sm" data-goto="agentReviews">Log a new entry</button>
-      </div>
-    </div>
-    <div class="card-body" id="dashAgentEntriesWrap" style="overflow-x:auto;"></div>
   </div>
 
   <div class="card" style="margin-bottom:20px;">
@@ -3148,6 +3251,20 @@ function renderMyDashboard(){
     </div>
   </div>
 
+  <div class="card attendance-compact" style="margin-top:20px;">
+    <div class="card-header"><h3>Attendance</h3><span style="font-size:11px; color:var(--slate-soft);">${monthLabel(currentMonth)} \u2014 adjusts your Agent Review target above</span></div>
+    <div class="card-body">
+      <form id="attendanceForm" style="display:flex; align-items:flex-end; gap:10px; flex-wrap:wrap;">
+        <div class="field" style="margin-bottom:0; width:70px;"><label class="field-label">Absent</label><input type="number" min="0" id="att_absent" value="${att.absent||0}"></div>
+        <div class="field" style="margin-bottom:0; width:70px;"><label class="field-label">VL</label><input type="number" min="0" id="att_vl" value="${att.vl||0}"></div>
+        <div class="field" style="margin-bottom:0; width:70px;"><label class="field-label">ML</label><input type="number" min="0" id="att_ml" value="${att.ml||0}"></div>
+        <div class="field" style="margin-bottom:0; width:70px;"><label class="field-label">EL</label><input type="number" min="0" id="att_el" value="${att.el||0}"></div>
+        <button type="submit" class="btn brass sm">Save</button>
+      </form>
+      <p class="field-hint" style="margin:10px 0 0 0;">${thisMonthTarget===null ? 'No monthly target has been set for you yet \u2014 attendance will apply once your supervisor sets one.' : `Base target this month: <strong>${thisMonthTarget}</strong>. Days off reduce it proportionally.`}</p>
+    </div>
+  </div>
+
   <div class="section-divider"><h3>Call Stats</h3></div>
 
   ${(()=>{
@@ -3197,6 +3314,18 @@ function renderMyDashboard(){
     </div>
     `;
   })()}
+
+  <div class="card" style="margin-top:20px;">
+    <div class="card-header">
+      <h3>Agent Entries</h3>
+      <div style="display:flex; align-items:center; gap:12px;">
+        <select id="dashAgentReviewMonthFilter" style="width:auto; font-size:12.5px; padding:6px 8px; ${myAgentEntriesExpanded?'':'display:none;'}"></select>
+        <button class="btn ghost sm" id="dashAgentEntriesToggleBtn">${myAgentEntriesExpanded?'Hide List':'Show Full List'}</button>
+        <button class="btn ghost sm" data-goto="agentReviews">Log a new entry</button>
+      </div>
+    </div>
+    <div class="card-body" id="dashAgentEntriesWrap" style="overflow-x:auto;"></div>
+  </div>
   `;
 }
 
@@ -3464,6 +3593,13 @@ function renderDashboardAgentEntriesTable(){
   const monthSel = document.getElementById('dashAgentReviewMonthFilter');
   if(!wrap) return;
   const all = STATE.agentReviews.filter(a=>a.supportId===viewerId);
+
+  if(!myAgentEntriesExpanded){
+    wrap.innerHTML = all.length
+      ? `<p class="field-hint" style="margin:0;">${all.length} entr${all.length===1?'y':'ies'} on file. Click <strong>Show Full List</strong> above to view them.</p>`
+      : emptyState('No agent entries yet', 'Log your first review or commendation from the Agent Review tab.', 'agentReviews', 'Go to Agent Review');
+    return;
+  }
 
   if(monthSel){
     const months = Array.from(new Set(all.map(a=>(a.date||'').slice(0,7)).filter(Boolean))).sort().reverse();
@@ -3919,9 +4055,33 @@ function attachViewHandlers(){
   }
 
   if(currentView==='myDashboard'){
+    const form = document.getElementById('attendanceForm');
+    if(form){
+      form.addEventListener('submit', async (e)=>{
+        e.preventDefault();
+        const viewerId = ensureViewerSupport();
+        const key = personalTargetKey(viewerId, currentMonth);
+        STATE.attendance[key] = {
+          absent: Math.max(0, parseInt(document.getElementById('att_absent').value)||0),
+          vl: Math.max(0, parseInt(document.getElementById('att_vl').value)||0),
+          ml: Math.max(0, parseInt(document.getElementById('att_ml').value)||0),
+          el: Math.max(0, parseInt(document.getElementById('att_el').value)||0),
+        };
+        await saveState();
+        render();
+        toast('Attendance saved');
+      });
+    }
     renderDashboardAgentEntriesTable();
     const dashMonthFilterEl = document.getElementById('dashAgentReviewMonthFilter');
     if(dashMonthFilterEl) dashMonthFilterEl.addEventListener('change', renderDashboardAgentEntriesTable);
+    const dashEntriesToggleBtn = document.getElementById('dashAgentEntriesToggleBtn');
+    if(dashEntriesToggleBtn){
+      dashEntriesToggleBtn.addEventListener('click', ()=>{
+        myAgentEntriesExpanded = !myAgentEntriesExpanded;
+        render();
+      });
+    }
   }
 
   if(currentView==='myRecords'){
@@ -4117,9 +4277,10 @@ function attachViewHandlers(){
             hint.textContent='Couldn\u2019t find any rows with User: Full Name, Accept Date, Active Time, Handle Time, and Speed To Answer columns in this file.';
             return;
           }
-          const { count, months } = await applyCallStatsUpload(rows, file.name);
+          const { count, skippedCount, months } = await applyCallStatsUpload(rows, file.name);
           hint.style.color='var(--green)';
-          hint.textContent=`Applied ${count} support/month row${count===1?'':'s'} covering ${months.map(monthLabel).join(', ')}.`;
+          hint.textContent=`Applied ${count} support/month row${count===1?'':'s'} covering ${months.map(monthLabel).join(', ')}.`
+            + (skippedCount ? ` Skipped ${skippedCount} name${skippedCount===1?'':'s'} not on the Active Roster.` : '');
           fileInput.value='';
           render();
           toast('Call stats uploaded');
