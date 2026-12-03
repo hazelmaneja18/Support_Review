@@ -1408,9 +1408,35 @@ function findOrCreateSupport(canonicalName, aliases){
 // picker and the Active Roster chip list with people who aren't actually
 // being evaluated here).
 function findExistingSupport(name){
-  const lower = (name||'').trim().toLowerCase();
-  if(!lower) return null;
-  return STATE.supports.find(s=>s.name.toLowerCase()===lower) || null;
+  const typed = (name||'').trim();
+  if(!typed) return null;
+  const lower = typed.toLowerCase();
+  let sup = STATE.supports.find(s=>s.name.toLowerCase()===lower);
+  if(sup) return sup;
+  // No exact match (e.g. the file has a middle name the roster doesn't, like
+  // "Zachary Jeremy Payabyab" vs "Zachary Payabyab") \u2014 fall back to matching
+  // by first name or last name alone, but only when exactly one support on
+  // the roster shares that name, so this never guesses between two people
+  // who happen to share a first or last name.
+  const typedParts = nameParts(typed);
+  if(!typedParts.length) return null;
+  const typedFirst = nameToken(typedParts[0]);
+  if(typedFirst){
+    const byFirst = STATE.supports.filter(s=>{
+      const parts = nameParts(s.name);
+      return parts.length && nameToken(parts[0])===typedFirst;
+    });
+    if(byFirst.length===1) return byFirst[0];
+  }
+  const typedLast = nameToken(typedParts[typedParts.length-1]);
+  if(typedLast){
+    const byLast = STATE.supports.filter(s=>{
+      const parts = nameParts(s.name);
+      return parts.length && nameToken(parts[parts.length-1])===typedLast;
+    });
+    if(byLast.length===1) return byLast[0];
+  }
+  return null;
 }
 async function ensureAugustSeed(){
   if(STATE.seededAugust2026) return;
